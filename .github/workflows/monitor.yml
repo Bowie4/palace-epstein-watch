@@ -2,37 +2,45 @@ name: Parlament Wien 18-19.12 (Epstein + Photo Tour)
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # check every ~10 min (GitHub may start runs a few minutes late)
-    - cron: "3 8 * * *"      # daily "alive" push at 09:03 Madrid/Vienna
+    - cron: "*/15 * * * *"   # backup: (re)starts the loop if the chain ever breaks
   workflow_dispatch:
     inputs:
       mode:
-        description: "check | test | heartbeat"
-        default: test
+        description: "loop | check | test | heartbeat"
+        default: loop
 
 permissions:
   actions: write
   contents: read
 
+# Only one loop at a time; manual test/check/heartbeat runs are never blocked by it.
 concurrency:
-  group: epstein-monitor
+  group: parlament-${{ (github.event_name == 'workflow_dispatch' && inputs.mode != 'loop') && github.run_id || 'loop' }}
   cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
       - id: run
         env:
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'pe19-rchdz3bknokbk7to5e5nih' }}  # private repo; secret overrides if set
-          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (github.event.schedule == '3 8 * * *' && 'heartbeat' || 'check') }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'pe19-rchdz3bknokbk7to5e5nih' }}
+          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'loop' }}
+          LOOP_MINUTES: "340"
+          INTERVAL_SEC: "120"
         run: python3 monitor.py
+
+      - name: Keep the chain going
+        if: always() && steps.run.outputs.done != 'true' && (github.event_name == 'schedule' || inputs.mode == 'loop')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/monitor.yml/dispatches" -f ref=main -f 'inputs[mode]=loop'
 
       - name: Stop after 19.12
         if: steps.run.outputs.done == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow disable monitor.yml -R "${{ github.repository }}"
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/monitor.yml/disable"

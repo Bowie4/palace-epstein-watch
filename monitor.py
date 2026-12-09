@@ -4,7 +4,8 @@ Watched:
   - Palais Epstein tours on 19.12.2026 (11:30 EN, 12:30 DE)
   - Parliament Photo Tours on 18.12.2026 and 19.12.2026 (15:15 EN)
 
-MODE env: check (default), heartbeat (daily "alive" push), test (push current status now).
+MODE env: loop (check every INTERVAL_SEC for LOOP_MINUTES; daily "alive" push at 9:xx),
+          check (one check), heartbeat ("alive" push), test (push current status now).
 """
 import datetime as dt
 import json
@@ -16,7 +17,7 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 TOPIC = os.environ["NTFY_TOPIC"].strip()
-MODE = (os.environ.get("MODE") or "check").strip()
+MODE = (os.environ.get("MODE") or "loop").strip()
 NTFY = "https://ntfy.sh"
 BASE = "https://www.parlament.gv.at"
 API = BASE + "/Filter/api/filter/data/600?js=eval&page=1&pagesize=200&sortrnr=2&ascDesc=ASC"
@@ -172,22 +173,23 @@ def status_line(t):
     return f"{label(t)} — {t['status']}"
 
 
-def main():
-    now = dt.datetime.now(TZ)
-    log(f"mode={MODE} now={now.isoformat()}")
+HEARTBEAT_TITLE = "Мониторинг Парламента работает"
 
-    if MODE == "check" and now > END:
-        publish("Мониторинг Парламента", "Мониторинг завершён: все отслеживаемые экскурсии уже начались.",
-                priority=4, tags=["checkered_flag"], dedupe_since="1d")
-        set_output("done", "true")
-        return
 
+def finish():
+    publish("Мониторинг Парламента", "Мониторинг завершён: все отслеживаемые экскурсии уже начались.",
+            priority=4, tags=["checkered_flag"], dedupe_since="1d")
+    set_output("done", "true")
+
+
+def run_once(mode, now):
+    """One check of the calendar. mode: check | test | heartbeat."""
     try:
         tours = fetch_tours()
     except Exception as e:  # noqa: BLE001
         log(str(e))
         publish("Мониторинг Парламента не работает",
-                f"Сайт Парламента не ответил: {str(e)[:200]}. Проверю снова через 10 минут.",
+                f"Сайт Парламента не ответил: {str(e)[:200]}. Продолжаю пробовать.",
                 priority=4, tags=["warning"], dedupe_since="3h")
         return
 
@@ -203,13 +205,12 @@ def main():
                 priority=4, tags=["warning"], dedupe_since="6h")
 
     summary = "\n".join(status_line(t) for t in tours) or "экскурсий не найдено"
-    if MODE == "test":
+    if mode == "test":
         publish("Мониторинг Парламента: тест", "Пуши работают. Сейчас:\n" + summary,
                 priority=4, tags=["white_check_mark"])
         return
-    if MODE == "heartbeat":
-        publish("Мониторинг Парламента работает", "Проверка каждые ~10 мин. Сейчас:\n" + summary,
-                priority=4, tags=["eyes"])
+    if mode == "heartbeat":
+        publish(HEARTBEAT_TITLE, "Проверка каждые ~2 мин. Сейчас:\n" + summary, priority=4, tags=["eyes"])
         return
 
     good = [t for t in tours if t["start"] > now and
@@ -227,6 +228,48 @@ def main():
                 "clear": True} for t in good[:3]]
     publish("Парламент: ЕСТЬ МЕСТА!", message, priority=5, tags=["rotating_light"],
             click=good[0]["url"], actions=actions, dedupe_since="8m")
+
+
+def heartbeat_due(now):
+    if now.hour != 9:
+        return False
+    return not any(ev.get("title") == HEARTBEAT_TITLE for ev in ntfy_recent("2h"))
+
+
+def loop():
+    minutes = int(os.environ.get("LOOP_MINUTES", "340"))
+    interval = int(os.environ.get("INTERVAL_SEC", "120"))
+    deadline = time.monotonic() + minutes * 60
+    n = 0
+    while True:
+        now = dt.datetime.now(TZ)
+        if now > END:
+            finish()
+            return
+        n += 1
+        log(f"--- check {n} at {now:%d.%m %H:%M:%S}")
+        try:
+            if heartbeat_due(now):
+                run_once("heartbeat", now)  # heartbeat push also reports current statuses
+            run_once("check", now)
+        except Exception as e:  # noqa: BLE001
+            log(f"check failed: {e!r}")
+        if time.monotonic() + interval > deadline:
+            log(f"loop window over after {n} checks; next run continues")
+            return
+        time.sleep(interval)
+
+
+def main():
+    now = dt.datetime.now(TZ)
+    log(f"mode={MODE} now={now.isoformat()}")
+    if MODE == "loop":
+        loop()
+        return
+    if MODE == "check" and now > END:
+        finish()
+        return
+    run_once(MODE, now)
 
 
 if __name__ == "__main__":
