@@ -27,7 +27,7 @@ jobs:
 
       - id: run
         env:
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'pe19-rchdz3bknokbk7to5e5nih' }}  # private repo; secret overrides if set
           MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (github.event.schedule == '3 8 * * *' && 'heartbeat' || 'check') }}
         run: python3 monitor.py
 
