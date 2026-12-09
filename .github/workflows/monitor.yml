@@ -1,0 +1,38 @@
+name: Palais Epstein 19.12
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # check every ~10 min (GitHub may start runs a few minutes late)
+    - cron: "3 8 * * *"      # daily "alive" push at 09:03 Madrid/Vienna
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check | test | heartbeat"
+        default: test
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: epstein-monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: run
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (github.event.schedule == '3 8 * * *' && 'heartbeat' || 'check') }}
+        run: python3 monitor.py
+
+      - name: Stop after 19.12
+        if: steps.run.outputs.done == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable monitor.yml -R "${{ github.repository }}"
