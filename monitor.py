@@ -178,7 +178,7 @@ def main():
 
     if MODE == "check" and now > END:
         publish("Мониторинг Парламента", "Мониторинг завершён: все отслеживаемые экскурсии уже начались.",
-                priority=2, tags=["checkered_flag"], dedupe_since="1d")
+                priority=4, tags=["checkered_flag"], dedupe_since="1d")
         set_output("done", "true")
         return
 
@@ -188,7 +188,7 @@ def main():
         log(str(e))
         publish("Мониторинг Парламента не работает",
                 f"Сайт Парламента не ответил: {str(e)[:200]}. Проверю снова через 10 минут.",
-                priority=3, tags=["warning"], dedupe_since="3h")
+                priority=4, tags=["warning"], dedupe_since="3h")
         return
 
     for t in tours:
@@ -200,16 +200,16 @@ def main():
     if missing:
         publish("Мониторинг Парламента: что-то не так",
                 "В календаре сайта не нашлось: " + ", ".join(missing) + " (отменены или сайт изменился).",
-                priority=3, tags=["warning"], dedupe_since="6h")
+                priority=4, tags=["warning"], dedupe_since="6h")
 
     summary = "\n".join(status_line(t) for t in tours) or "экскурсий не найдено"
     if MODE == "test":
         publish("Мониторинг Парламента: тест", "Пуши работают. Сейчас:\n" + summary,
-                priority=3, tags=["white_check_mark"])
+                priority=4, tags=["white_check_mark"])
         return
     if MODE == "heartbeat":
         publish("Мониторинг Парламента работает", "Проверка каждые ~10 мин. Сейчас:\n" + summary,
-                priority=2, tags=["eyes"])
+                priority=4, tags=["eyes"])
         return
 
     good = [t for t in tours if t["start"] > now and
