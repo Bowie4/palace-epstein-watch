@@ -226,7 +226,7 @@ def main():
     actions = [{"action": "view", "label": f"Записаться: {t['short']} {t['day']:%d.%m} {t['time']}", "url": t["url"],
                 "clear": True} for t in good[:3]]
     publish("Парламент: ЕСТЬ МЕСТА!", message, priority=5, tags=["rotating_light"],
-            click=good[0]["url"], actions=actions, dedupe_since="30m")
+            click=good[0]["url"], actions=actions, dedupe_since="8m")
 
 
 if __name__ == "__main__":
