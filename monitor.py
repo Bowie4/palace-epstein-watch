@@ -1,4 +1,8 @@
-"""Watch Palais Epstein tours on 19.12.2026 and push to ntfy when >= 2 seats are free.
+"""Watch Parliament tours in Vienna and push to ntfy when >= 2 seats are free.
+
+Watched:
+  - Palais Epstein tours on 19.12.2026 (11:30 EN, 12:30 DE)
+  - Parliament Photo Tours on 18.12.2026 and 19.12.2026 (15:15 EN)
 
 MODE env: check (default), heartbeat (daily "alive" push), test (push current status now).
 """
@@ -8,7 +12,6 @@ import os
 import re
 import sys
 import time
-import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
 
@@ -16,11 +19,18 @@ TOPIC = os.environ["NTFY_TOPIC"].strip()
 MODE = (os.environ.get("MODE") or "check").strip()
 NTFY = "https://ntfy.sh"
 BASE = "https://www.parlament.gv.at"
-API = BASE + "/Filter/api/filter/data/600?js=eval&page=1&pagesize=20&sortrnr=2&ascDesc=ASC"
+API = BASE + "/Filter/api/filter/data/600?js=eval&page=1&pagesize=200&sortrnr=2&ascDesc=ASC"
 TZ = ZoneInfo("Europe/Vienna")
-DAY = dt.date(2026, 12, 19)
 NEED = 2
-END = dt.datetime(2026, 12, 19, 12, 30, tzinfo=TZ)
+
+# name shown in pushes, regex on FORMAT/title, dates to watch
+WATCH = [
+    {"name": "Palais Epstein", "short": "Epstein", "pattern": r"Palais Epstein", "days": [dt.date(2026, 12, 19)]},
+    {"name": "Фототур Парламента", "short": "Фототур", "pattern": r"Photo ?Tour|Fototour",
+     "days": [dt.date(2026, 12, 18), dt.date(2026, 12, 19)]},
+]
+ALL_DAYS = sorted({d for w in WATCH for d in w["days"]})
+END = dt.datetime(2026, 12, 19, 15, 15, tzinfo=TZ)  # last watched tour start
 MEETING = "Сбор: главный вход Парламента за фонтаном Афины, за 30 мин до начала, с паспортом."
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
@@ -48,13 +58,9 @@ def iso_utc(d):
 
 
 def fetch_tours():
-    start = dt.datetime.combine(DAY, dt.time(0, 0), TZ)
-    end = start + dt.timedelta(days=1) - dt.timedelta(milliseconds=1)
-    body = json.dumps({
-        "TERMINART": ["Führung"],
-        "FORMAT": ["Führung Palais Epstein"],
-        "DATERANGE": [iso_utc(start), iso_utc(end)],
-    }).encode("utf-8")
+    start = dt.datetime.combine(ALL_DAYS[0], dt.time(0, 0), TZ)
+    end = dt.datetime.combine(ALL_DAYS[-1], dt.time(0, 0), TZ) + dt.timedelta(days=1) - dt.timedelta(milliseconds=1)
+    body = json.dumps({"TERMINART": ["Führung"], "DATERANGE": [iso_utc(start), iso_utc(end)]}).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -65,9 +71,8 @@ def fetch_tours():
     last = None
     for attempt in range(3):
         try:
-            status, text = http(API, body, headers)
-            data = json.loads(text)
-            return parse(data)
+            _, text = http(API, body, headers)
+            return parse(json.loads(text))
         except Exception as e:  # noqa: BLE001
             last = e
             log(f"fetch attempt {attempt + 1} failed: {e!r}")
@@ -76,39 +81,44 @@ def fetch_tours():
 
 
 def parse(data):
-    header = data["header"]
     col = {}
-    for h in header:
-        name = h.get("feld_name") or h.get("label")
-        col.setdefault(name, h["rnr"] - 1)
-    i_date = col.get("DATUM", 0)
-    i_time = col.get("ZEIT", 2)
-    i_link = col.get("Link", 4)
-    i_book = col.get("BUCHUNG", 23)
-    i_avail = col.get("VERFUEGBAR", 27)
-    i_lang = col.get("FUEHRUNGSSPRACHE", 28)
-    tours = []
+    for h in data["header"]:
+        col.setdefault(h.get("feld_name") or h.get("label"), h["rnr"] - 1)
+    i_date, i_time = col.get("DATUM", 0), col.get("ZEIT", 2)
+    i_title, i_link = col.get("TEXT", 3), col.get("Link", 4)
+    i_fmt, i_book = col.get("FORMAT", 19), col.get("BUCHUNG", 23)
+    i_avail, i_lang = col.get("VERFUEGBAR", 27), col.get("FUEHRUNGSSPRACHE", 28)
+    tours, seen = [], set()
     for row in data.get("rows", []):
-        if row[i_date] != DAY.strftime("%d.%m.%Y"):
+        text = f"{row[i_fmt] or ''} {row[i_title] or ''}"
+        try:
+            day = dt.datetime.strptime(row[i_date], "%d.%m.%Y").date()
+        except Exception:  # noqa: BLE001
             continue
+        watch = next((w for w in WATCH if day in w["days"] and re.search(w["pattern"], text, re.I)), None)
+        if not watch or row[i_link] in seen:
+            continue
+        seen.add(row[i_link])
         book = (row[i_book] or "").strip()
         m = re.search(r"(\d+)\s*/\s*(\d+)", book)
         if m:
             free, total = int(m.group(1)), int(m.group(2))
-        elif re.search(r"booked out|ausgebucht", book, re.I) or row[i_avail] == "A":
+        elif re.search(r"booked out|ausgebucht|cancelled|abgesagt", book, re.I) or row[i_avail] == "A":
             free, total = 0, None
         else:
-            free, total = None, None  # unknown format
-        lang_raw = row[i_lang] or "[]"
+            free, total = None, None
         try:
-            langs = json.loads(lang_raw)
+            langs = json.loads(row[i_lang] or "[]")
         except Exception:  # noqa: BLE001
-            langs = [lang_raw]
-        lang = {"Englisch": "EN", "Deutsch": "DE"}.get(langs[0] if langs else "", ",".join(langs))
+            langs = [row[i_lang]]
+        lang = {"Englisch": "EN", "Deutsch": "DE"}.get(langs[0] if langs else "", ",".join(map(str, langs)))
         hh, mm = map(int, row[i_time].split(":"))
         tours.append({
+            "watch": watch["name"],
+            "short": watch["short"],
+            "day": day,
             "time": row[i_time],
-            "start": dt.datetime.combine(DAY, dt.time(hh, mm), TZ),
+            "start": dt.datetime.combine(day, dt.time(hh, mm), TZ),
             "lang": lang,
             "status": book or str(row[i_avail]),
             "free": free,
@@ -116,11 +126,11 @@ def parse(data):
             "open": row[i_avail] == "J",
             "url": BASE + row[i_link] + "?selectedtab=anmeldung",
         })
+    tours.sort(key=lambda t: (t["start"], t["watch"], t["url"]))
     return tours
 
 
 def ntfy_recent(since):
-    """Messages published to the topic within `since` (e.g. '30m')."""
     try:
         _, text = http(f"{NTFY}/{TOPIC}/json?poll=1&since={since}", headers={"User-Agent": UA})
     except Exception as e:  # noqa: BLE001
@@ -150,13 +160,16 @@ def publish(title, message, priority=3, tags=None, click=None, actions=None, ded
         payload["click"] = click
     if actions:
         payload["actions"] = actions
-    http(NTFY, json.dumps(payload).encode("utf-8"),
-         {"Content-Type": "application/json", "User-Agent": UA})
+    http(NTFY, json.dumps(payload).encode("utf-8"), {"Content-Type": "application/json", "User-Agent": UA})
     log(f"pushed: {title} | {message}")
 
 
+def label(t):
+    return f"{t['day']:%d.%m} {t['time']} {t['watch']} ({t['lang']})"
+
+
 def status_line(t):
-    return f"{t['time']} {t['lang']} — {t['status']}"
+    return f"{label(t)} — {t['status']}"
 
 
 def main():
@@ -164,7 +177,7 @@ def main():
     log(f"mode={MODE} now={now.isoformat()}")
 
     if MODE == "check" and now > END:
-        publish("Palais Epstein 19.12", "Мониторинг завершён, экскурсии 19.12 уже начались.",
+        publish("Мониторинг Парламента", "Мониторинг завершён: все отслеживаемые экскурсии уже начались.",
                 priority=2, tags=["checkered_flag"], dedupe_since="1d")
         set_output("done", "true")
         return
@@ -173,33 +186,34 @@ def main():
         tours = fetch_tours()
     except Exception as e:  # noqa: BLE001
         log(str(e))
-        publish("Palais Epstein: проверка не работает",
+        publish("Мониторинг Парламента не работает",
                 f"Сайт Парламента не ответил: {str(e)[:200]}. Проверю снова через 10 минут.",
                 priority=3, tags=["warning"], dedupe_since="3h")
         return
 
     for t in tours:
         log(status_line(t))
-    if not tours:
-        publish("Palais Epstein: проверка не работает",
-                "Экскурсий на 19.12 нет в календаре сайта (отменены или сайт изменился).",
+
+    missing = [w["name"] for w in WATCH
+               if any(dt.datetime.combine(d, dt.time(23, 59), TZ) > now for d in w["days"])
+               and not any(t["watch"] == w["name"] for t in tours)]
+    if missing:
+        publish("Мониторинг Парламента: что-то не так",
+                "В календаре сайта не нашлось: " + ", ".join(missing) + " (отменены или сайт изменился).",
                 priority=3, tags=["warning"], dedupe_since="6h")
-        return
 
-    upcoming = [t for t in tours if t["start"] > now]
-    summary = "\n".join(status_line(t) for t in tours)
-
+    summary = "\n".join(status_line(t) for t in tours) or "экскурсий не найдено"
     if MODE == "test":
-        publish("Palais Epstein: тест мониторинга",
-                "Пуши работают. Сейчас на 19.12:\n" + summary, priority=3, tags=["white_check_mark"])
+        publish("Мониторинг Парламента: тест", "Пуши работают. Сейчас:\n" + summary,
+                priority=3, tags=["white_check_mark"])
         return
     if MODE == "heartbeat":
-        publish("Palais Epstein: мониторинг работает",
-                "Проверка каждые ~10 мин. Сейчас на 19.12:\n" + summary, priority=2, tags=["eyes"])
+        publish("Мониторинг Парламента работает", "Проверка каждые ~10 мин. Сейчас:\n" + summary,
+                priority=2, tags=["eyes"])
         return
 
-    good = [t for t in upcoming
-            if (t["free"] is not None and t["free"] >= NEED) or (t["free"] is None and t["open"])]
+    good = [t for t in tours if t["start"] > now and
+            ((t["free"] is not None and t["free"] >= NEED) or (t["free"] is None and t["open"]))]
     if not good:
         log("no tour with enough free seats")
         return
@@ -207,11 +221,11 @@ def main():
     lines = []
     for t in good:
         seats = f"{t['free']} из {t['total']} мест свободно" if t["free"] is not None else "запись открыта"
-        lines.append(f"{t['time']} ({t['lang']}): {seats}")
+        lines.append(f"{label(t)}: {seats}")
     message = "\n".join(lines) + "\n" + MEETING
-    actions = [{"action": "view", "label": f"Записаться {t['time']} {t['lang']}", "url": t["url"], "clear": True}
-               for t in good[:3]]
-    publish("Palais Epstein 19.12: ЕСТЬ МЕСТА!", message, priority=5, tags=["rotating_light"],
+    actions = [{"action": "view", "label": f"Записаться: {t['short']} {t['day']:%d.%m} {t['time']}", "url": t["url"],
+                "clear": True} for t in good[:3]]
+    publish("Парламент: ЕСТЬ МЕСТА!", message, priority=5, tags=["rotating_light"],
             click=good[0]["url"], actions=actions, dedupe_since="30m")
 
 
