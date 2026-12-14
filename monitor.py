@@ -174,6 +174,8 @@ def status_line(t):
 
 
 HEARTBEAT_TITLE = "Мониторинг Парламента работает"
+MISS_STREAK = 0
+MISS_ALERT_AFTER = int(os.environ.get("MISS_ALERT_AFTER", "3"))  # consecutive checks before a "site changed" push
 
 
 def finish():
@@ -196,12 +198,32 @@ def run_once(mode, now):
     for t in tours:
         log(status_line(t))
 
-    missing = [w["name"] for w in WATCH
-               if any(dt.datetime.combine(d, dt.time(23, 59), TZ) > now for d in w["days"])
-               and not any(t["watch"] == w["name"] for t in tours)]
+    def find_missing(ts):
+        return [w["name"] for w in WATCH
+                if any(dt.datetime.combine(d, dt.time(23, 59), TZ) > now for d in w["days"])
+                and not any(t["watch"] == w["name"] for t in ts)]
+
+    global MISS_STREAK
+    missing = find_missing(tours)
     if missing:
+        # The site sometimes returns an incomplete list for a moment: re-check before worrying.
+        time.sleep(15)
+        try:
+            retry = fetch_tours()
+            if len(retry) >= len(tours):
+                tours = retry
+                for t in tours:
+                    log("retry: " + status_line(t))
+        except Exception as e:  # noqa: BLE001
+            log(f"retry failed: {e!r}")
+        missing = find_missing(tours)
+    MISS_STREAK = MISS_STREAK + 1 if missing else 0
+    if missing:
+        log(f"missing in calendar ({MISS_STREAK} check(s) in a row): {missing}")
+    if missing and MISS_STREAK >= MISS_ALERT_AFTER:
         publish("Мониторинг Парламента: что-то не так",
-                "В календаре сайта не нашлось: " + ", ".join(missing) + " (отменены или сайт изменился).",
+                "В календаре сайта не нашлось уже ~" + str(MISS_STREAK * 2) + " мин: " + ", ".join(missing)
+                + " (отменены или сайт изменился).",
                 priority=4, tags=["warning"], dedupe_since="6h")
 
     summary = "\n".join(status_line(t) for t in tours) or "экскурсий не найдено"
