@@ -30,7 +30,7 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'pe19-rchdz3bknokbk7to5e5nih' }}
           MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'loop' }}
           LOOP_MINUTES: "340"
-          INTERVAL_SEC: "120"
+          INTERVAL_SEC: "45"
         run: python3 monitor.py
 
       - name: Keep the chain going

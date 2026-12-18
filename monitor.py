@@ -175,6 +175,7 @@ def status_line(t):
 
 HEARTBEAT_TITLE = "Мониторинг Парламента работает"
 MISS_STREAK = 0
+LAST_STATUS = {}  # url -> status, to push on any change of seats
 MISS_ALERT_AFTER = int(os.environ.get("MISS_ALERT_AFTER", "3"))  # consecutive checks before a "site changed" push
 
 
@@ -225,6 +226,16 @@ def run_once(mode, now):
                 "В календаре сайта не нашлось уже ~" + str(MISS_STREAK * 2) + " мин: " + ", ".join(missing)
                 + " (отменены или сайт изменился).",
                 priority=4, tags=["warning"], dedupe_since="6h")
+
+    changed = []
+    for t in tours:
+        prev = LAST_STATUS.get(t["url"])
+        if prev is not None and prev != t["status"]:
+            changed.append(f"{label(t)}: {prev} → {t['status']}")
+        LAST_STATUS[t["url"]] = t["status"]
+    if changed and mode == "check":
+        publish("Парламент: места изменились", f"{now:%H:%M:%S}\n" + "\n".join(changed),
+                priority=4, tags=["arrows_counterclockwise"], click=tours[0]["url"])
 
     summary = "\n".join(status_line(t) for t in tours) or "экскурсий не найдено"
     if mode == "test":
